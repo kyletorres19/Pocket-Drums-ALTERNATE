@@ -42,9 +42,18 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.hypot
+import kotlin.math.pow
+import kotlin.random.Random
 import kotlin.math.roundToInt
 
 /** One drum/cymbal on the kit. cx, cy, r are in the kit's reference space (REF_W x REF_H). */
+/** Groups of pads that can roll (bit flags, stored together in preferences). */
+const val ROLL_SNARE = 1
+const val ROLL_TOM = 2
+const val ROLL_KICK = 4
+const val ROLL_HAT = 8
+const val ROLL_CYMBAL = 16
+
 data class Pad(
     val id: Int,                 // also the index in DrumViewModel.pads and DrumViewModel.params
     val label: String,
@@ -256,19 +265,65 @@ class DrumViewModel(app: Application) : AndroidViewModel(app) {
     var bluetoothOutput by mutableStateOf(false)
         private set
 
+    /** Where playback is (or will resume from), in ms. */
+    var positionMs by mutableStateOf(0L)
+        private set
+    /** Length of the loaded track in ms, 0 when unknown. */
+    var durationMs by mutableStateOf(0L)
+        private set
+    private var playFrom = 0L
+    @Volatile private var playClock = 0L
+    @Volatile private var playGeneration = 0
+
+    private fun readDuration(): Long {
+        val ex = android.media.MediaExtractor()
+        return try {
+            ex.setDataSource(trackFile.path)
+            (0 until ex.trackCount).map { ex.getTrackFormat(it) }
+                .firstOrNull { it.containsKey(android.media.MediaFormat.KEY_DURATION) }
+                ?.getLong(android.media.MediaFormat.KEY_DURATION)?.div(1000) ?: 0L
+        } catch (e: Exception) { 0L } finally { ex.release() }
+    }
+
+    private fun currentPosition(): Long {
+        if (playClock == 0L) return playFrom
+        val p = playFrom + SystemClock.elapsedRealtime() - playClock - backing.latencyMs
+        return p.coerceIn(playFrom, if (durationMs > 0) maxOf(durationMs, playFrom) else Long.MAX_VALUE)
+    }
+
+    fun seekTo(ms: Long) {
+        if (isRecording) return
+        val wasPlaying = isPlaying
+        stopAllPlayback()
+        positionMs = ms.coerceIn(0L, (durationMs - 500).coerceAtLeast(0L))
+        if (wasPlaying) togglePlay()
+    }
+
+    fun restart() {
+        if (isRecording) return
+        stopAllPlayback()
+        positionMs = 0L
+        togglePlay()
+    }
+
     private val keepAlive = OutputKeepAlive(app) { bt -> mainHandler.post { bluetoothOutput = bt } }
 
     init {
         backing.volume = trackVolume
         if (trackFile.exists()) trackName = prefs.getString("track_name", null)
+        if (trackName != null) durationMs = readDuration()
     }
 
     /** Call from the activity's onStart / onStop. */
-    fun onForeground() = keepAlive.start()
+    fun onForeground() {
+        engine.wake()
+        keepAlive.start()
+    }
     fun onBackground() {
         stopMetronome()
         stopAllPlayback()
         keepAlive.stop()
+        engine.sleep()
     }
 
     fun loadTrack(uri: Uri) {
@@ -303,7 +358,10 @@ class DrumViewModel(app: Application) : AndroidViewModel(app) {
                 tmp.renameTo(trackFile)
                 val name = queryName(uri) ?: "backing track"
                 prefs.edit().putString("track_name", name).apply()
-                withContext(Dispatchers.Main) { trackName = name; trackStatus = "Loaded $name" }
+                val length = readDuration()
+                withContext(Dispatchers.Main) {
+                    trackName = name; durationMs = length; positionMs = 0L; trackStatus = "Loaded $name"
+                }
             } catch (e: Exception) {
                 withContext(Dispatchers.Main) { trackStatus = e.message ?: "Couldn't load that file" }
             }
@@ -316,6 +374,8 @@ class DrumViewModel(app: Application) : AndroidViewModel(app) {
         prefs.edit().remove("track_name").apply()
         trackName = null
         trackStatus = ""
+        durationMs = 0L
+        positionMs = 0L
     }
 
     fun updateTrackVolume(v: Float) { trackVolume = v.coerceIn(0f, 1f); backing.volume = trackVolume }
@@ -323,8 +383,11 @@ class DrumViewModel(app: Application) : AndroidViewModel(app) {
     fun setSyncOffset(ms: Int) { syncOffsetMs = ms.coerceIn(-300, 500) }
     fun saveSyncOffset() { prefs.edit().putInt("sync_offset", syncOffsetMs).apply() }
 
-    /** Plays/stops only the backing track (no drum recording needed). */
+    /** Stops playback and recording; a playing song keeps its position so it can resume. */
     private fun stopAllPlayback() {
+        if (isPlaying) positionMs = currentPosition()
+        playGeneration++
+        playClock = 0L
         playJob?.cancel()
         backing.stop()
         isPlaying = false
@@ -335,10 +398,10 @@ class DrumViewModel(app: Application) : AndroidViewModel(app) {
      * Starts the song and returns the elapsedRealtime at which it began sounding,
      * or the current time if there is no song / it failed to start.
      */
-    private suspend fun startBacking(): Long {
+    private suspend fun startBacking(startMs: Long = 0L): Long {
         if (trackName == null || !trackFile.exists()) return SystemClock.elapsedRealtime()
         val started = CompletableDeferred<Long>()
-        backing.start(trackFile, { t -> started.complete(t) }, { started.complete(-1L) })
+        backing.start(trackFile, startMs, { t -> started.complete(t) }, { started.complete(-1L) })
         val t = started.await()
         if (t < 0) {
             withContext(Dispatchers.Main) { trackStatus = "Couldn't play that file" }
@@ -351,6 +414,16 @@ class DrumViewModel(app: Application) : AndroidViewModel(app) {
 
     /** How late the song is heard compared with when it was written; hits are timed against what the player heard. */
     private fun heardDelayMs(): Long = if (trackName != null) (backing.latencyMs + syncOffsetMs).toLong() else 0L
+
+    /**
+     * The song is heard [BackingTrack.latencyMs] after it is written, a drum hit [DrumEngine.outputLatencyMs] after.
+     * Firing drums that much later (or earlier) when replaying keeps them on the beat of the song.
+     */
+    private fun playbackLeadMs(): Long {
+        val song = backing.latencyMs
+        val drums = engine.outputLatencyMs
+        return if (song > 0 && drums > 0) (song - drums).coerceIn(-50, 250).toLong() else 0L
+    }
 
     private val recorded = mutableListOf<Triple<Long, Int, Float>>()
     private var recordStart = 0L
@@ -462,7 +535,7 @@ class DrumViewModel(app: Application) : AndroidViewModel(app) {
     /** 0 = every hit full volume, 1 = lightest taps are very quiet. */
     var touchStrength by mutableStateOf(prefs.getFloat("touch_str", 0.7f).coerceIn(0f, 1f))
         private set
-    /** What the screen is reporting, shown in the Sounds menu so you can tell if it works on your phone. */
+    /** What the screen is reporting, shown in the Dynamics panel so you can tell if it works on your phone. */
     var touchSource by mutableStateOf("waiting for taps")
         private set
 
@@ -524,10 +597,177 @@ class DrumViewModel(app: Application) : AndroidViewModel(app) {
             return 1f
         }
         if (touchSource != src) touchSource = src
-        return (1f - touchStrength * 0.9f * (1f - n.coerceIn(0f, 1f))).coerceIn(0.05f, 1f)
+        val shaped = n.coerceIn(0f, 1f).pow(2f.pow(1f - 2f * touchCurve)) // curve 0.5 = linear
+        return (1f - touchStrength * 0.9f * (1f - shaped)).coerceIn(0.05f, 1f)
+    }
+
+    // ---------- dynamics: curve, soft timbre, ghost notes, accents ----------
+
+    /** 0 = you have to hit harder for loud sounds, 0.5 = linear, 1 = loud sounds come easily. */
+    var touchCurve by mutableStateOf(prefs.getFloat("touch_curve", 0.5f).coerceIn(0f, 1f))
+        private set
+    /** Soft hits get a darker, shorter sound instead of only being quieter. */
+    var softTimbre by mutableStateOf(prefs.getBoolean("soft_timbre", true))
+        private set
+    /** Velocity (0..1) of a ghost note, played while the GHOST button is held. */
+    var ghostLevel by mutableStateOf(prefs.getFloat("ghost_level", 0.3f).coerceIn(0.1f, 0.6f))
+        private set
+    /** Held-down modifier buttons on the kit. */
+    var ghostHeld by mutableStateOf(false)
+    var accentHeld by mutableStateOf(false)
+    /** Velocity of the last pad hit, shown in the Dynamics panel. */
+    var lastHitText by mutableStateOf("")
+        private set
+    var lastVel by mutableStateOf(0f)
+        private set
+
+    init { engine.setDynamicTimbre(softTimbre) }
+
+    fun updateTouchCurve(v: Float) { touchCurve = v.coerceIn(0f, 1f) }
+    fun saveTouchCurve() { prefs.edit().putFloat("touch_curve", touchCurve).apply() }
+
+    fun updateSoftTimbre(on: Boolean) {
+        softTimbre = on
+        engine.setDynamicTimbre(on)
+        prefs.edit().putBoolean("soft_timbre", on).apply()
+    }
+
+    fun updateGhostLevel(v: Float) { ghostLevel = v.coerceIn(0.1f, 0.6f) }
+    fun saveGhostLevel() { prefs.edit().putFloat("ghost_level", ghostLevel).apply() }
+
+    /**
+     * Velocity for one finger-down on a pad: a fixed soft level while GHOST is held, full while ACCENT is held,
+     * otherwise from touch pressure / finger size.
+     */
+    fun padVelocity(pressure: Float, size: Float): Float {
+        val v = when {
+            ghostHeld -> ghostLevel
+            accentHeld -> 1f
+            else -> touchVelocity(pressure, size)
+        }
+        lastVel = v
+        lastHitText = "Last hit: ${(v * 127f).roundToInt()} / 127" + if (ghostHeld) " (ghost)" else if (accentHeld) " (accent)" else ""
+        return v
     }
 
     // ---------- playing ----------
+
+    // ---------- 3D cymbal motion: where and how hard each pad was last struck ----------
+
+    var cymbal3d by mutableStateOf(prefs.getBoolean("cymbal3d", true))
+        private set
+    fun updateCymbal3d(on: Boolean) { cymbal3d = on; prefs.edit().putBoolean("cymbal3d", on).apply() }
+
+    private val pendingStrike = ConcurrentHashMap<Int, Pair<Float, Float>>()
+    private val strikes = ConcurrentHashMap<Int, Pair<Float, Float>>()
+    private val strikeVels = ConcurrentHashMap<Int, Float>()
+
+    /** The touch layer reports where on pad [id] the finger landed, as -1..1 from its centre. */
+    fun noteStrike(id: Int, nx: Float, ny: Float) { pendingStrike[id] = nx to ny }
+    fun strikeOf(id: Int): Pair<Float, Float> = strikes[id] ?: (0f to 0f)
+    fun strikeVelOf(id: Int): Float = strikeVels[id] ?: 1f
+
+    // ---------- side buttons (GHOST / ACCENT / ROLL): what shows, where, how big ----------
+
+    var railOn by mutableStateOf(prefs.getBoolean("rail_on", true))
+        private set
+    var railGhost by mutableStateOf(prefs.getBoolean("rail_ghost", true))
+        private set
+    var railAccent by mutableStateOf(prefs.getBoolean("rail_accent", true))
+        private set
+    var railRoll by mutableStateOf(prefs.getBoolean("rail_roll", true))
+        private set
+    var railRight by mutableStateOf(prefs.getBoolean("rail_right", false))
+        private set
+    var railSmall by mutableStateOf(prefs.getBoolean("rail_small", false))
+        private set
+
+    fun updateRailOn(on: Boolean) { railOn = on; prefs.edit().putBoolean("rail_on", on).apply() }
+    fun updateRailGhost(on: Boolean) { railGhost = on; prefs.edit().putBoolean("rail_ghost", on).apply() }
+    fun updateRailAccent(on: Boolean) { railAccent = on; prefs.edit().putBoolean("rail_accent", on).apply() }
+    fun updateRailRoll(on: Boolean) { railRoll = on; prefs.edit().putBoolean("rail_roll", on).apply() }
+    fun updateRailRight(on: Boolean) { railRight = on; prefs.edit().putBoolean("rail_right", on).apply() }
+    fun updateRailSmall(on: Boolean) { railSmall = on; prefs.edit().putBoolean("rail_small", on).apply() }
+
+    // ---------- roll: hold a pad and it keeps playing ----------
+
+    var rollEnabled by mutableStateOf(prefs.getBoolean("roll_on", true))
+        private set
+    /** How long a finger has to stay on a pad before the roll starts (ms). */
+    var rollDelayMs by mutableIntStateOf(prefs.getInt("roll_delay", 350).coerceIn(1, 800))
+        private set
+    /** Roll speed in hits per second. */
+    var rollRate by mutableIntStateOf(prefs.getInt("roll_rate", 14).coerceIn(6, 24))
+        private set
+    /** 0 = steady, 1 = build up (crescendo), 2 = fade out. */
+    var rollShape by mutableIntStateOf(prefs.getInt("roll_shape", 1).coerceIn(0, 2))
+        private set
+    /** Slight random timing and volume, and the "weaker hand" alternates, so it sounds played by a person. */
+    var rollHumanize by mutableStateOf(prefs.getBoolean("roll_human", true))
+        private set
+    var rollGroups by mutableIntStateOf(prefs.getInt("roll_groups", ROLL_SNARE or ROLL_TOM or ROLL_CYMBAL))
+        private set
+
+    fun updateRollEnabled(on: Boolean) { rollEnabled = on; prefs.edit().putBoolean("roll_on", on).apply() }
+    fun updateRollDelay(ms: Int) { rollDelayMs = ms.coerceIn(1, 800) }
+    fun updateRollRate(r: Int) { rollRate = r.coerceIn(6, 24) }
+    fun saveRoll() { prefs.edit().putInt("roll_delay", rollDelayMs).putInt("roll_rate", rollRate).apply() }
+    fun updateRollShape(i: Int) { rollShape = i.coerceIn(0, 2); prefs.edit().putInt("roll_shape", rollShape).apply() }
+    fun updateRollHumanize(on: Boolean) { rollHumanize = on; prefs.edit().putBoolean("roll_human", on).apply() }
+    fun toggleRollGroup(bit: Int, on: Boolean) {
+        rollGroups = if (on) rollGroups or bit else rollGroups and bit.inv()
+        prefs.edit().putInt("roll_groups", rollGroups).apply()
+    }
+
+    private fun rollGroupOf(id: Int): Int {
+        val p = pads.getOrNull(id) ?: return 0
+        return when (p.type) {
+            PadType.SNARE, PadType.LOW_SNARE, PadType.SNARE_RIM, PadType.LOW_SNARE_RIM -> ROLL_SNARE
+            PadType.KICK -> ROLL_KICK
+            PadType.CLOSED_HAT, PadType.OPEN_HAT -> ROLL_HAT
+            PadType.CRASH, PadType.CRASH2, PadType.SPLASH, PadType.RIDE -> ROLL_CYMBAL
+            else -> ROLL_TOM
+        }
+    }
+
+    fun rollAllowed(id: Int): Boolean = rollEnabled && (rollGroups and rollGroupOf(id)) != 0
+
+    /**
+     * Runs while a finger stays on pad [id]: waits for the hold time, then keeps hitting the pad until the
+     * coroutine is cancelled (finger lifted). [startVel] is the velocity of the first touch.
+     */
+    suspend fun runRoll(id: Int, startVel: Float, onTick: () -> Unit) {
+        delay(rollDelayMs.toLong())
+        val t0 = SystemClock.elapsedRealtime()
+        var next = t0.toDouble()
+        var n = 0
+        while (true) {
+            val elapsed = (SystemClock.elapsedRealtime() - t0).toFloat()
+            // GHOST / ACCENT can be held in the middle of a roll
+            val base = when {
+                ghostHeld -> ghostLevel
+                accentHeld -> 1f
+                else -> startVel
+            }
+            val shaped = when (rollShape) {
+                1 -> base * (0.45f + 0.55f * (elapsed / 1500f).coerceAtMost(1f))
+                2 -> base * (1f - 0.65f * (elapsed / 2000f).coerceAtMost(1f))
+                else -> base
+            }
+            var vel = shaped
+            if (rollHumanize) {
+                vel *= (0.9f + Random.nextFloat() * 0.2f)
+                if (n % 2 == 1) vel *= 0.93f // the other hand is a little weaker
+            }
+            hit(id, vel.coerceIn(0.05f, 1f))
+            onTick()
+            n++
+            var interval = 1000.0 / rollRate
+            if (rollHumanize) interval *= 0.93 + Random.nextDouble() * 0.14
+            next += interval
+            delay((next - SystemClock.elapsedRealtime()).toLong().coerceAtLeast(1L))
+        }
+    }
 
     /** Called on finger-down. */
     fun hit(id: Int, vel: Float = 1f) {
@@ -541,6 +781,13 @@ class DrumViewModel(app: Application) : AndroidViewModel(app) {
         engine.trigger(id, vel)
         val midiVel = (gains[id] * master * vel * 127f).roundToInt().coerceIn(0, 127)
         if (midiVel > 0) midi.hit(pad.type, midiVel) // mixer volume and touch strength also scale MIDI velocity
+        // Hits that did not come from a touch (roll, playback, preview) strike near the last spot, with a little drift.
+        val spot = pendingStrike.remove(id) ?: strikes[id]?.let { p ->
+            (p.first * 0.7f + (Random.nextFloat() - 0.5f) * 0.5f).coerceIn(-1f, 1f) to
+                (p.second * 0.7f + (Random.nextFloat() - 0.5f) * 0.5f).coerceIn(-1f, 1f)
+        } ?: ((Random.nextFloat() - 0.5f) to (Random.nextFloat() - 0.5f))
+        strikes[id] = spot
+        strikeVels[id] = vel
         hits.tryEmit(id)
     }
 
@@ -1344,6 +1591,7 @@ class DrumViewModel(app: Application) : AndroidViewModel(app) {
             backing.stop()
         } else {
             stopAllPlayback()
+            positionMs = 0L
             recorded.clear()
             recordStart = SystemClock.elapsedRealtime()
             isRecording = true
@@ -1357,7 +1605,7 @@ class DrumViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** Plays the recorded drums together with the backing track; with no recording it just plays the song. */
+    /** Play / pause: the backing track plus any recorded drums, from [positionMs]. */
     fun togglePlay() {
         if (isPlaying) {
             stopAllPlayback()
@@ -1367,19 +1615,41 @@ class DrumViewModel(app: Application) : AndroidViewModel(app) {
         val events = recorded.toList()
         val hasTrack = trackName != null
         if (events.isEmpty() && !hasTrack) return
+        val from = positionMs
+        val generation = ++playGeneration
+        playFrom = from
+        playClock = 0L
         isPlaying = true
         playJob = scope.launch {
+            var ticker: Job? = null
             try {
-                val start = startBacking()
+                val start = startBacking(from)
+                if (generation != playGeneration) return@launch
+                playClock = start
+                ticker = launch {
+                    while (generation == playGeneration) {
+                        positionMs = currentPosition()
+                        delay(100)
+                    }
+                }
+                val lead = playbackLeadMs()
                 for ((t, id, v) in events) {
-                    val wait = t - (SystemClock.elapsedRealtime() - start)
+                    if (t < from) continue
+                    val wait = t - from + lead - (SystemClock.elapsedRealtime() - start)
                     if (wait > 0) delay(wait)
                     fire(id, v)
                 }
                 if (hasTrack) while (backing.isPlaying) delay(100) // let the song finish
+                ticker.cancel()
+                if (generation == playGeneration) positionMs = 0L // finished: rewind
             } finally {
-                backing.stop()
-                isPlaying = false
+                ticker?.cancel()
+                // An old job must not stop the playback that replaced it (seek / restart).
+                if (generation == playGeneration) {
+                    backing.stop()
+                    playClock = 0L
+                    isPlaying = false
+                }
             }
         }
     }

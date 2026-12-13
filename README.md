@@ -64,6 +64,39 @@ Tap **MIXER** in the top bar. There is one knob per drum/cymbal plus a MASTER kn
 Drag a knob up/down to change its volume live; tap it to hear the pad. Levels are saved,
 and they also scale the MIDI velocity sent to FL Studio.
 
+## Dynamics, ghost notes and accents
+Open the gear icon, then **Dynamics** (its own panel, separate from Sounds).
+- **Curve:** reshapes how hard you must tap for loud hits (harder / linear / easier).
+- **Darker tone for soft hits:** soft hits crossfade to a duller, shorter version of the sound, like a real drum.
+  Turn it off to get plain volume changes only.
+- **GHOST button** (bottom left of the kit): while held, every hit is a quiet ghost note (level is adjustable).
+  **ACCENT** forces a full-force hit. Hold one with a thumb and play with the other fingers.
+- Velocity also goes out over MIDI, and recorded takes keep it, so ghost notes play back and reach FL Studio.
+- A live meter at the top of the Dynamics panel shows the velocity (0-127) of your last hit, so you can tune the settings while tapping pads.
+
+## Roll
+Keep a finger on a pad and it rolls. Open the gear icon, then **Roll**, to set the hold time before it starts, the speed,
+whether it builds up, stays steady or fades out, a "natural feel" option (uneven timing and volume), and which
+pads roll (snares, toms, kicks, hi-hats, cymbals). The ROLL button on the left edge turns rolling on and off.
+GHOST and ACCENT now sit in a slim column on the left edge, so they no longer cover any pads.
+
+## 3D cymbals
+Cymbals tilt away from where you hit them and swing back with a damped wobble, with moving light across the metal
+and shimmer rings from the strike point. Harder hits move more; crashes move most, the ride less, closed hi-hat
+barely. Closing the hi-hat stops an open hi-hat from swinging. Switch it off under Settings > Look ("3D cymbal motion").
+
+## Side buttons
+GHOST, ACCENT and ROLL live in a slim column next to the kit. Under **Settings > Side buttons** you can hide the whole
+column, show or hide each button, move it to the left or right edge, and make the buttons smaller.
+The Dynamics and Roll menus are opened from Settings (gear icon), which keeps the top bar uncluttered.
+
+## Low-latency drum engine
+All pads play through one low-latency audio stream with a small software mixer (about 4 ms blocks), at the
+phone's native sample rate. Earlier versions used many separate AudioTracks, and Android only gives a few of
+those the fast path, so some pads played late, especially while a backing track was running. The mixer also
+adjusts its own buffer if the phone glitches. Replaying a recording over a backing track now compensates for
+the difference between the song's and the drums' output delay. Bluetooth headphones still add their own delay.
+
 ## Custom WAV sounds
 Open the sound menu (the menu icon), pick a pad, and tap **Load WAV**. Any PCM/float .wav works
 (8/16/24/32-bit, mono or stereo, any sample rate; the first 8 seconds are used). The sound is
