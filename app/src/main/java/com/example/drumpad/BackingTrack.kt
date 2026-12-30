@@ -68,7 +68,7 @@ class BackingTrack {
         }
 
         override fun run() {
-            Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
+            Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO) // stays below the drum mixer
             val extractor = MediaExtractor()
             var codec: MediaCodec? = null
             var started = false
@@ -95,25 +95,24 @@ class BackingTrack {
                 var framesWritten = 0L
                 var sr = fmt.getInteger(MediaFormat.KEY_SAMPLE_RATE)
                 var ch = fmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
-                var scratch = ByteArray(0)
 
                 while (alive && !outputDone) {
-                    if (!inputDone) {
-                        val i = codec.dequeueInputBuffer(5_000)
-                        if (i >= 0) {
-                            val buf = codec.getInputBuffer(i)!!
-                            val n = extractor.readSampleData(buf, 0)
-                            if (n < 0) {
-                                codec.queueInputBuffer(i, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
-                                inputDone = true
-                            } else {
-                                codec.queueInputBuffer(i, 0, n, extractor.sampleTime, 0)
-                                extractor.advance()
-                            }
+                    // Hand the decoder everything it has room for, without waiting.
+                    while (!inputDone) {
+                        val i = codec.dequeueInputBuffer(0)
+                        if (i < 0) break
+                        val buf = codec.getInputBuffer(i)!!
+                        val n = extractor.readSampleData(buf, 0)
+                        if (n < 0) {
+                            codec.queueInputBuffer(i, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                            inputDone = true
+                        } else {
+                            codec.queueInputBuffer(i, 0, n, extractor.sampleTime, 0)
+                            extractor.advance()
                         }
                     }
 
-                    val o = codec.dequeueOutputBuffer(info, 5_000)
+                    val o = codec.dequeueOutputBuffer(info, 10_000)
                     when {
                         o == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
                             val of = codec.outputFormat
@@ -129,16 +128,16 @@ class BackingTrack {
                                 if (track == null) track = buildTrack(sr, ch)
                                 val t = track ?: return
                                 val out = codec.getOutputBuffer(o)!!
-                                if (scratch.size < size) scratch = ByteArray(size)
+                                out.limit(info.offset + info.size)
                                 out.position(info.offset + skip)
-                                out.get(scratch, 0, size)
                                 var off = 0
                                 while (off < size && alive) {
-                                    val w = t.write(scratch, off, size - off) // blocks when the buffer is full
+                                    // Straight from the decoder's buffer (no copy); blocks when the track is full.
+                                    val w = t.write(out, size - off, AudioTrack.WRITE_BLOCKING)
                                     if (w < 0) return
                                     off += w
                                     // Not playing yet: stop filling once ~120 ms is queued, then go.
-                                    if (!started && (framesWritten + off / (2 * ch)) >= sr / 8) {
+                                    if (!started && (w == 0 || framesWritten + off / (2 * ch) >= sr / 8)) {
                                         t.setVolume(volume)
                                         t.play()
                                         started = true

@@ -72,6 +72,15 @@ data class Pad(
     val showText: Boolean = true // false = no label painted on the pad
 )
 
+/** How one drum rolls. [shape]: 0 = steady, 1 = build up, 2 = fade out. */
+data class RollSettings(
+    val on: Boolean,
+    val delayMs: Int,
+    val rate: Int,
+    val shape: Int,
+    val humanize: Boolean
+)
+
 /** Look and default size used when a pad of this type is added to the kit. */
 class PadStyle(val label: String, val color: Color, val isCymbal: Boolean, val head: Color, val r: Float)
 
@@ -320,6 +329,7 @@ class DrumViewModel(app: Application) : AndroidViewModel(app) {
         keepAlive.start()
     }
     fun onBackground() {
+        sequencerRunning = false; sequencerJob?.cancel()
         stopMetronome()
         stopAllPlayback()
         keepAlive.stop()
@@ -426,6 +436,66 @@ class DrumViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private val recorded = mutableListOf<Triple<Long, Int, Float>>()
+
+    // Studio: 16-step pattern, loop playback and global send effects.
+    val sequencerSteps = mutableStateListOf<Boolean>().apply { repeat(16) { add(false) } }
+    var sequencerPad by mutableIntStateOf(10)
+    var sequencerRunning by mutableStateOf(false)
+        private set
+    var overdubEnabled by mutableStateOf(false)
+    var reverbAmount by mutableStateOf(prefs.getFloat("fx_reverb", 0.12f))
+        private set
+    var delayAmount by mutableStateOf(prefs.getFloat("fx_delay", 0f))
+        private set
+    var midiChannel by mutableIntStateOf(prefs.getInt("midi_channel", 10).coerceIn(1,16))
+        private set
+    private var sequencerJob: Job? = null
+
+    fun toggleStep(step: Int) { if (step in 0..15) sequencerSteps[step] = !sequencerSteps[step] }
+    fun undoLastHit() { if (recorded.isNotEmpty()) recorded.removeAt(recorded.lastIndex) }
+    fun quantizeRecording(subdivision: Int = 4) {
+        val grid = (60_000.0 / metroBpm / subdivision.coerceAtLeast(1)).toLong().coerceAtLeast(1L)
+        for (i in recorded.indices) { val e=recorded[i]; recorded[i]=Triple(((e.first + grid/2) / grid) * grid,e.second,e.third) }
+        recorded.sortBy { it.first }
+    }
+    fun selectSequencerPad(id: Int) { sequencerPad = id.coerceIn(0, pads.lastIndex) }
+    fun setReverb(v: Float) { reverbAmount=v.coerceIn(0f,0.8f); engine.setEffects(reverbAmount,delayAmount); prefs.edit().putFloat("fx_reverb",reverbAmount).apply() }
+    fun setDelay(v: Float) { delayAmount=v.coerceIn(0f,0.7f); engine.setEffects(reverbAmount,delayAmount); prefs.edit().putFloat("fx_delay",delayAmount).apply() }
+    fun setMidiChannel(v: Int) { midiChannel=v.coerceIn(1,16); prefs.edit().putInt("midi_channel",midiChannel).apply() }
+
+    fun startSequencer() {
+        if (sequencerRunning) { sequencerRunning=false; sequencerJob?.cancel(); return }
+        sequencerRunning=true
+        sequencerJob=scope.launch {
+            var step=0
+            while (sequencerRunning) {
+                if (sequencerSteps[step]) fire(sequencerPad, 0.85f)
+                val beatMs=60_000.0/metroBpm
+                delay((beatMs/4.0).toLong().coerceAtLeast(1L))
+                step=(step+1)%16
+            }
+        }
+    }
+
+    fun exportMidi(uri: Uri) { val events=recorded.toList().map { StudioTools.Event(it.first,it.second,it.third) }; appCtx.contentResolver.openOutputStream(uri)?.use { StudioTools.writeMidi(it,events,pads.toList(),metroBpm,midiChannel-1) } }
+    fun exportWav(uri: Uri) { val events=recorded.toList().map { StudioTools.Event(it.first,it.second,it.third) }; appCtx.contentResolver.openOutputStream(uri)?.use { StudioTools.writeWav(it,events,pads.toList(),metroBpm) } }
+
+    fun saveKitPreset(name: String) {
+        val safe=name.trim().take(32).ifBlank { "My Kit" }
+        val obj=org.json.JSONObject()
+        prefs.all.forEach { (k,v) -> when(v) { is String -> obj.put(k,v); is Int -> obj.put(k,v); is Long -> obj.put(k,v); is Float -> obj.put(k,v.toDouble()); is Boolean -> obj.put(k,v); is Set<*> -> obj.put(k,org.json.JSONArray(v)) } }
+        File(appCtx.filesDir,"preset_${safe.replace(Regex("[^A-Za-z0-9_-]"),"_")}.json").writeText(obj.toString())
+        kitPresetStatus="Saved preset: $safe"
+    }
+    var kitPresetStatus by mutableStateOf("")
+        private set
+    fun loadKitPreset(name: String) {
+        val file=File(appCtx.filesDir,"preset_${name.replace(Regex("[^A-Za-z0-9_-]"),"_")}.json")
+        if (!file.exists()) { kitPresetStatus="Preset not found"; return }
+        try { val obj=org.json.JSONObject(file.readText()); val edit=prefs.edit().clear(); obj.keys().forEach { k -> val v=obj.get(k); when(v) { is String -> edit.putString(k,v); is Int -> edit.putInt(k,v); is Long -> edit.putLong(k,v); is Double -> edit.putFloat(k,v.toFloat()); is Boolean -> edit.putBoolean(k,v) } }; edit.apply(); kitPresetStatus="Loaded $name — reopen app to apply all settings" }
+        catch(e:Exception) { kitPresetStatus="Couldn't load preset: ${e.message}" }
+    }
+    fun availableKitPresets(): List<String> = appCtx.filesDir.listFiles()?.mapNotNull { f -> if(f.name.startsWith("preset_") && f.name.endsWith(".json")) f.name.removePrefix("preset_").removeSuffix(".json") else null } ?: emptyList()
     private var recordStart = 0L
     private var playJob: Job? = null
 
@@ -436,6 +506,7 @@ class DrumViewModel(app: Application) : AndroidViewModel(app) {
         master = prefs.getFloat("master_gain", 1f)
         gains.forEachIndexed { i, g -> engine.setGain(i, g) }
         engine.setMaster(master)
+        engine.setEffects(reverbAmount, delayAmount)
         pads.forEach { params.add(loadParams(it)) }
         pads.forEach {
             val name = prefs.getString("pad${it.id}_wav", null)
@@ -693,30 +764,54 @@ class DrumViewModel(app: Application) : AndroidViewModel(app) {
 
     var rollEnabled by mutableStateOf(prefs.getBoolean("roll_on", true))
         private set
-    /** How long a finger has to stay on a pad before the roll starts (ms). */
-    var rollDelayMs by mutableIntStateOf(prefs.getInt("roll_delay", 350).coerceIn(1, 800))
-        private set
-    /** Roll speed in hits per second. */
-    var rollRate by mutableIntStateOf(prefs.getInt("roll_rate", 14).coerceIn(6, 24))
-        private set
-    /** 0 = steady, 1 = build up (crescendo), 2 = fade out. */
-    var rollShape by mutableIntStateOf(prefs.getInt("roll_shape", 1).coerceIn(0, 2))
-        private set
-    /** Slight random timing and volume, and the "weaker hand" alternates, so it sounds played by a person. */
-    var rollHumanize by mutableStateOf(prefs.getBoolean("roll_human", true))
-        private set
-    var rollGroups by mutableIntStateOf(prefs.getInt("roll_groups", ROLL_SNARE or ROLL_TOM or ROLL_CYMBAL))
-        private set
-
     fun updateRollEnabled(on: Boolean) { rollEnabled = on; prefs.edit().putBoolean("roll_on", on).apply() }
-    fun updateRollDelay(ms: Int) { rollDelayMs = ms.coerceIn(1, 800) }
-    fun updateRollRate(r: Int) { rollRate = r.coerceIn(6, 24) }
-    fun saveRoll() { prefs.edit().putInt("roll_delay", rollDelayMs).putInt("roll_rate", rollRate).apply() }
-    fun updateRollShape(i: Int) { rollShape = i.coerceIn(0, 2); prefs.edit().putInt("roll_shape", rollShape).apply() }
-    fun updateRollHumanize(on: Boolean) { rollHumanize = on; prefs.edit().putBoolean("roll_human", on).apply() }
-    fun toggleRollGroup(bit: Int, on: Boolean) {
-        rollGroups = if (on) rollGroups or bit else rollGroups and bit.inv()
-        prefs.edit().putInt("roll_groups", rollGroups).apply()
+
+    /** Settings edited or read so far, by owner pad id. Every drum has its own. */
+    private val rollMap = mutableStateMapOf<Int, RollSettings>()
+
+    /** A rim zone rolls with the drum it belongs to. */
+    private fun rollOwner(id: Int): Int =
+        if (pads.getOrNull(id)?.hidden == true) pads.firstOrNull { it.rimId == id }?.id ?: id else id
+
+    fun rollFor(id: Int): RollSettings {
+        val owner = rollOwner(id)
+        return rollMap[owner] ?: loadRoll(owner)
+    }
+
+    /** Falls back to the old shared roll settings, so an existing setup carries over to every drum. */
+    private fun loadRoll(id: Int): RollSettings {
+        val k = "pad${id}_roll_"
+        val groups = prefs.getInt("roll_groups", ROLL_SNARE or ROLL_TOM or ROLL_CYMBAL)
+        return RollSettings(
+            on = prefs.getBoolean(k + "on", (groups and rollGroupOf(id)) != 0),
+            delayMs = prefs.getInt(k + "delay", prefs.getInt("roll_delay", 350)).coerceIn(1, 800),
+            rate = prefs.getInt(k + "rate", prefs.getInt("roll_rate", 14)).coerceIn(6, 24),
+            shape = prefs.getInt(k + "shape", prefs.getInt("roll_shape", 1)).coerceIn(0, 2),
+            humanize = prefs.getBoolean(k + "human", prefs.getBoolean("roll_human", true))
+        )
+    }
+
+    /** Live change (slider drag); call [saveRoll] to keep it. */
+    fun setRoll(id: Int, s: RollSettings) { rollMap[rollOwner(id)] = s }
+
+    fun saveRoll(id: Int) {
+        val owner = rollOwner(id)
+        val e = prefs.edit()
+        putRoll(e, owner, rollFor(owner))
+        e.apply()
+    }
+
+    fun copyRollToAll(id: Int) {
+        val s = rollFor(id)
+        val e = prefs.edit()
+        pads.filter { !it.hidden }.forEach { rollMap[it.id] = s; putRoll(e, it.id, s) }
+        e.apply()
+    }
+
+    private fun putRoll(e: android.content.SharedPreferences.Editor, id: Int, s: RollSettings) {
+        val k = "pad${id}_roll_"
+        e.putBoolean(k + "on", s.on).putInt(k + "delay", s.delayMs).putInt(k + "rate", s.rate)
+            .putInt(k + "shape", s.shape).putBoolean(k + "human", s.humanize)
     }
 
     private fun rollGroupOf(id: Int): Int {
@@ -730,18 +825,20 @@ class DrumViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun rollAllowed(id: Int): Boolean = rollEnabled && (rollGroups and rollGroupOf(id)) != 0
+    fun rollAllowed(id: Int): Boolean = rollEnabled && rollFor(id).on
 
     /**
      * Runs while a finger stays on pad [id]: waits for the hold time, then keeps hitting the pad until the
      * coroutine is cancelled (finger lifted). [startVel] is the velocity of the first touch.
      */
     suspend fun runRoll(id: Int, startVel: Float, onTick: () -> Unit) {
-        delay(rollDelayMs.toLong())
+        val owner = rollOwner(id)
+        delay(rollFor(owner).delayMs.toLong())
         val t0 = SystemClock.elapsedRealtime()
         var next = t0.toDouble()
         var n = 0
         while (true) {
+            val s = rollFor(owner)
             val elapsed = (SystemClock.elapsedRealtime() - t0).toFloat()
             // GHOST / ACCENT can be held in the middle of a roll
             val base = when {
@@ -749,23 +846,25 @@ class DrumViewModel(app: Application) : AndroidViewModel(app) {
                 accentHeld -> 1f
                 else -> startVel
             }
-            val shaped = when (rollShape) {
+            var vel = when (s.shape) {
                 1 -> base * (0.45f + 0.55f * (elapsed / 1500f).coerceAtMost(1f))
                 2 -> base * (1f - 0.65f * (elapsed / 2000f).coerceAtMost(1f))
                 else -> base
             }
-            var vel = shaped
-            if (rollHumanize) {
+            var interval = 1000.0 / s.rate
+            if (s.humanize) {
                 vel *= (0.9f + Random.nextFloat() * 0.2f)
                 if (n % 2 == 1) vel *= 0.93f // the other hand is a little weaker
+                interval *= 0.93 + Random.nextDouble() * 0.14
             }
             hit(id, vel.coerceIn(0.05f, 1f))
             onTick()
             n++
-            var interval = 1000.0 / rollRate
-            if (rollHumanize) interval *= 0.93 + Random.nextDouble() * 0.14
             next += interval
-            delay((next - SystemClock.elapsedRealtime()).toLong().coerceAtLeast(1L))
+            // After a stall, carry on from now instead of firing the missed hits in a burst.
+            val now = SystemClock.elapsedRealtime()
+            if (next < now) next = now + interval
+            delay((next - now).toLong().coerceAtLeast(1L))
         }
     }
 
@@ -780,7 +879,7 @@ class DrumViewModel(app: Application) : AndroidViewModel(app) {
         if (pad.type == PadType.CLOSED_HAT) pads.forEach { if (it.type == PadType.OPEN_HAT) engine.stop(it.id) } // hi-hat choke
         engine.trigger(id, vel)
         val midiVel = (gains[id] * master * vel * 127f).roundToInt().coerceIn(0, 127)
-        if (midiVel > 0) midi.hit(pad.type, midiVel) // mixer volume and touch strength also scale MIDI velocity
+        if (midiVel > 0) midi.hit(pad.type, midiVel, midiChannel - 1) // mixer volume and touch strength also scale MIDI velocity
         // Hits that did not come from a touch (roll, playback, preview) strike near the last spot, with a little drift.
         val spot = pendingStrike.remove(id) ?: strikes[id]?.let { p ->
             (p.first * 0.7f + (Random.nextFloat() - 0.5f) * 0.5f).coerceIn(-1f, 1f) to
@@ -1010,6 +1109,7 @@ class DrumViewModel(app: Application) : AndroidViewModel(app) {
         val e = prefs.edit()
         prefs.all.keys.filter { it.startsWith(prefix) }.forEach { e.remove(it) }
         e.apply()
+        rollMap.remove(id)
     }
 
     /** Applies the colours / label the user picked in the Look menu (if any) on top of a pad. */
@@ -1592,7 +1692,7 @@ class DrumViewModel(app: Application) : AndroidViewModel(app) {
         } else {
             stopAllPlayback()
             positionMs = 0L
-            recorded.clear()
+            if (!overdubEnabled) recorded.clear()
             recordStart = SystemClock.elapsedRealtime()
             isRecording = true
             if (trackName != null) {
@@ -1612,7 +1712,7 @@ class DrumViewModel(app: Application) : AndroidViewModel(app) {
             return
         }
         if (isRecording) { isRecording = false; backing.stop() }
-        val events = recorded.toList()
+        val events = recorded.sortedBy { it.first } // overdubs are appended out of order
         val hasTrack = trackName != null
         if (events.isEmpty() && !hasTrack) return
         val from = positionMs

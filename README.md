@@ -1,4 +1,4 @@
-# Pocket Drums
+# Pocket Drums v12 — Electronic Drum Studio
 
 Logo: `app/src/main/res/drawable/ic_launcher_foreground.xml` (app icon) and `logo.svg` (standalone). In-app mark: `LogoMark` in MainActivity.kt.
 
@@ -75,10 +75,9 @@ Open the gear icon, then **Dynamics** (its own panel, separate from Sounds).
 - A live meter at the top of the Dynamics panel shows the velocity (0-127) of your last hit, so you can tune the settings while tapping pads.
 
 ## Roll
-Keep a finger on a pad and it rolls. Open the gear icon, then **Roll**, to set the hold time before it starts, the speed,
-whether it builds up, stays steady or fades out, a "natural feel" option (uneven timing and volume), and which
-pads roll (snares, toms, kicks, hi-hats, cymbals). The ROLL button on the left edge turns rolling on and off.
-GHOST and ACCENT now sit in a slim column on the left edge, so they no longer cover any pads.
+Keep a finger on a pad and it rolls. Open the gear icon, then **Roll**, pick a drum, and set whether it rolls,
+the hold time, the speed, the loudness shape and "natural feel". Every drum has its own settings (a rim shares
+its drum's), and one button copies them to all drums. The ROLL button on the left edge turns all rolling on and off.
 
 ## 3D cymbals
 Cymbals tilt away from where you hit them and swing back with a damped wobble, with moving light across the metal
@@ -111,3 +110,16 @@ Tap **Track**, then **Load MP3** (MP3/AAC/OGG/FLAC/WAV all work; it is copied in
   so the first hit is no longer swallowed or late. Recorded hits are shifted back by the output delay so they line up with
   the song on playback; fine-tune with the **Bluetooth sync** slider. Live playing over Bluetooth still has the
   headphones' own 100-250 ms delay, which only wired/USB audio removes.
+
+## PocketDrums v12 — Studio workspace
+
+The Studio button in the top bar opens the new workspace:
+- **16-step sequencer:** choose a pad, toggle any of 16 steps, and play/stop the loop. It follows the metronome BPM.
+- **Kit presets:** save the current SharedPreferences settings to a named JSON preset in app storage. Loading restores the saved preference values; restart the app to reinitialize all screens and audio state. Custom WAV sample files and imported image assets are stored separately and are not bundled into a preset.
+- **MIDI export:** export the recorded event timeline as a Standard MIDI File (type 0), preserving timing and velocity, with selectable MIDI channel. Channel 10 is the General MIDI drum default.
+- **WAV export:** export a mono 44.1 kHz / 16-bit synthesized drum rendering of the recorded hit timeline. This is a synthesized preview mix, not a bounce of the exact loaded WAV samples or backing track.
+- **Recording tools:** overdub mode, undo last recorded hit, and 1/16-note quantization.
+- **Master effects:** lightweight global room/reverb and delay sends in the low-latency mixer.
+- **MIDI channel:** select channels 1–16 for live MIDI output; the existing General MIDI pad note map is retained.
+
+The original kit editor, pad sounds, mixer, backing track, dynamics, rolls, metronome, and visual customization remain in place.

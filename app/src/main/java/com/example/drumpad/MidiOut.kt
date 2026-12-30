@@ -61,13 +61,13 @@ class MidiOut(ctx: Context) {
         }
     }
 
-    fun hit(type: PadType, velocity: Int = 110) {
+    fun hit(type: PadType, velocity: Int = 110, channel: Int = 9) {
         val p = port ?: return
         val n = noteFor(type)
         try {
-            p.send(byteArrayOf(0x99.toByte(), n.toByte(), velocity.toByte()), 0, 3)
+            p.send(byteArrayOf((0x90 or (channel and 0x0f)).toByte(), n.toByte(), velocity.toByte()), 0, 3)
             h.postDelayed({
-                try { p.send(byteArrayOf(0x89.toByte(), n.toByte(), 0), 0, 3) } catch (e: Throwable) {}
+                try { p.send(byteArrayOf((0x80 or (channel and 0x0f)).toByte(), n.toByte(), 0), 0, 3) } catch (e: Throwable) {}
             }, 100)
         } catch (e: Throwable) {
         }

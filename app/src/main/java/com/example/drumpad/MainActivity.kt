@@ -192,7 +192,7 @@ object TouchInfo {
 
 // ------------------------------------------------------------------ screen
 
-private enum class Panel { NONE, SOUNDS, MIXER, LAYOUT, METRO, LOOK, SETTINGS, DYNAMICS, ROLL }
+private enum class Panel { NONE, SOUNDS, MIXER, LAYOUT, METRO, LOOK, SETTINGS, DYNAMICS, ROLL, STUDIO }
 
 @Composable
 fun DrumApp(vm: DrumViewModel) {
@@ -202,6 +202,8 @@ fun DrumApp(vm: DrumViewModel) {
     var trackOpen by remember { mutableStateOf(false) }
     var lookSel by remember { mutableIntStateOf(8) }
     var editSel by remember { mutableIntStateOf(8) }
+    val midiExporter = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("audio/midi")) { uri -> if (uri != null) vm.exportMidi(uri) }
+    val wavExporter = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("audio/wav")) { uri -> if (uri != null) vm.exportWav(uri) }
 
     // Only one panel is open at a time; tapping its button again closes it.
     fun toggle(p: Panel) { panel = if (panel == p) Panel.NONE else p }
@@ -227,10 +229,13 @@ fun DrumApp(vm: DrumViewModel) {
             settingsOpen = settingsOpen || dynamicsOpen || rollOpen,
             onMixer = { toggle(Panel.MIXER) },
             onMetro = { toggle(Panel.METRO) },
-            onSettings = { toggle(Panel.SETTINGS) }
+            onSettings = { toggle(Panel.SETTINGS) },
+            onStudio = { toggle(Panel.STUDIO) }
         )
         if (trackOpen) TrackDialog(vm = vm, onClose = { trackOpen = false })
-        KitArea(
+        if (panel == Panel.STUDIO) {
+            StudioPanel(vm, onMidi = { midiExporter.launch("PocketDrums.mid") }, onWav = { wavExporter.launch("PocketDrums.wav") }, onClose = { panel = Panel.NONE })
+        } else KitArea(
             vm = vm,
             panelOpen = panelOpen,
             selected = selected.coerceIn(0, vm.pads.lastIndex),
@@ -580,7 +585,8 @@ private fun TopBar(
     settingsOpen: Boolean,
     onMixer: () -> Unit,
     onMetro: () -> Unit,
-    onSettings: () -> Unit
+    onSettings: () -> Unit,
+    onStudio: () -> Unit
 ) {
     val recording = vm.isRecording
     val pulse by rememberInfiniteTransition(label = "rec").animateFloat(
@@ -649,6 +655,8 @@ private fun TopBar(
             }
         }
 
+        BarButton("Studio", Ember, active = false, onClick = onStudio) { Text("16", color = Cream, fontSize = 11.sp, fontWeight = FontWeight.Bold) }
+        Spacer(Modifier.width(6.dp))
         BarButton(
             if (vm.isPlaying) "Pause" else "Play",
             Color(0xFF3B82F6), active = vm.isPlaying, onClick = { vm.togglePlay() }
@@ -679,6 +687,85 @@ private fun TopBar(
                 tint = if (settingsOpen) Ember else Cream,
                 modifier = Modifier.size(26.dp)
             )
+        }
+    }
+}
+
+// ------------------------------------------------------------------ studio workspace
+
+@Composable
+private fun StudioPanel(vm: DrumViewModel, onMidi: () -> Unit, onWav: () -> Unit, onClose: () -> Unit) {
+    Column(Modifier.fillMaxSize().background(Color(0xFF0B1018)).verticalScroll(rememberScrollState()).padding(16.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) { Text("ELECTRONIC DRUM STUDIO", color = Cream, fontSize = 18.sp, fontWeight = FontWeight.Black); Text("Sequencer · Presets · Export · Effects", color = Muted, fontSize = 11.sp) }
+            TextButton(onClick = onClose) { Text("CLOSE") }
+        }
+        Surface(color = Color(0xFF151D29), shape = RoundedCornerShape(16.dp)) {
+            Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Text("16-STEP SEQUENCER", color = Cream, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                    Button(onClick = { vm.startSequencer() }) { Text(if(vm.sequencerRunning) "STOP" else "PLAY LOOP") }
+                }
+                Text("Choose a pad, then tap steps to program a repeating pattern.", color = Muted, fontSize = 11.sp)
+                Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    vm.pads.filter { !it.hidden && it.enabled }.forEach { pad ->
+                        FilterChip(selected = vm.sequencerPad == pad.id, onClick = { vm.selectSequencerPad(pad.id) }, label = { Text(pad.label, fontSize = 10.sp) })
+                    }
+                }
+                for (row in 0..1) Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                    for (col in 0..7) {
+                        val i=row*8+col
+                        Box(Modifier.weight(1f).height(42.dp).clip(RoundedCornerShape(7.dp)).background(if(vm.sequencerSteps[i]) Ember else Color(0xFF273244)).clickable { vm.toggleStep(i) }, contentAlignment = Alignment.Center) {
+                            Text("${i+1}", color=if(vm.sequencerSteps[i]) Color.Black else Cream, fontWeight=FontWeight.Bold, fontSize=12.sp)
+                        }
+                    }
+                }
+            }
+        }
+        Surface(color = Color(0xFF151D29), shape = RoundedCornerShape(16.dp)) {
+            Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("KIT PRESET MANAGER", color = Cream, fontWeight = FontWeight.Bold)
+                Text("Save your current app settings as a named preset. Loading applies saved preferences after restarting.", color = Muted, fontSize = 11.sp)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(onClick = { vm.saveKitPreset("My Kit") }, modifier = Modifier.weight(1f)) { Text("SAVE MY KIT") }
+                    OutlinedButton(onClick = { vm.loadKitPreset("My_Kit") }, modifier = Modifier.weight(1f)) { Text("LOAD MY KIT") }
+                }
+                Text(vm.kitPresetStatus, color = Ember, fontSize = 11.sp)
+                vm.availableKitPresets().forEach { name -> TextButton(onClick = { vm.loadKitPreset(name) }) { Text("Load $name") } }
+            }
+        }
+        Surface(color = Color(0xFF151D29), shape = RoundedCornerShape(16.dp)) {
+            Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("ADVANCED RECORDING", color = Cream, fontWeight = FontWeight.Bold)
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) { Text("Overdub mode", color=Cream); Text("Keep the previous take when recording again", color=Muted, fontSize=10.sp) }
+                    Switch(checked=vm.overdubEnabled, onCheckedChange={vm.overdubEnabled=it})
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(onClick={ vm.undoLastHit() }, modifier=Modifier.weight(1f)) { Text("UNDO LAST HIT") }
+                    OutlinedButton(onClick={ vm.quantizeRecording() }, modifier=Modifier.weight(1f)) { Text("QUANTIZE 1/16") }
+                }
+            }
+        }
+        Surface(color = Color(0xFF151D29), shape = RoundedCornerShape(16.dp)) {
+            Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("AUDIO EFFECTS", color = Cream, fontWeight = FontWeight.Bold)
+                Text("Room / reverb", color = Muted, fontSize = 12.sp); Slider(value=vm.reverbAmount, onValueChange=vm::setReverb, valueRange=0f..0.8f)
+                Text("Delay", color = Muted, fontSize = 12.sp); Slider(value=vm.delayAmount, onValueChange=vm::setDelay, valueRange=0f..0.7f)
+            }
+        }
+        Surface(color = Color(0xFF151D29), shape = RoundedCornerShape(16.dp)) {
+            Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("EXPORT & MIDI", color = Cream, fontWeight = FontWeight.Bold)
+                Text("MIDI export preserves event timing and velocity. WAV export renders a synthesized preview mix of the recorded hits.", color = Muted, fontSize = 11.sp)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(onClick=onMidi, modifier=Modifier.weight(1f)) { Text("EXPORT MIDI") }
+                    Button(onClick=onWav, modifier=Modifier.weight(1f)) { Text("EXPORT WAV") }
+                }
+                Text("MIDI channel: ${vm.midiChannel}", color=Muted, fontSize=12.sp)
+                Slider(value=vm.midiChannel.toFloat(), onValueChange={vm.setMidiChannel(it.toInt().coerceIn(1,16))}, valueRange=1f..16f, steps=14)
+                Text("Use channel 10 for General MIDI drum maps, or choose another channel for custom routing.", color=Muted, fontSize=10.sp)
+            }
         }
     }
 }
@@ -999,65 +1086,91 @@ private fun RollPanel(vm: DrumViewModel, onClose: () -> Unit) {
                 )
             }
 
-            ParamSlider(
-                label = "Hold before rolling", valueText = "${vm.rollDelayMs} ms",
-                value = vm.rollDelayMs.toFloat(), range = 1f..800f,
-                onChange = { vm.updateRollDelay(it.roundToInt()) },
-                onDone = { vm.saveRoll() }
-            )
-            ParamSlider(
-                label = "Speed", valueText = "${vm.rollRate} hits / sec",
-                value = vm.rollRate.toFloat(), range = 6f..24f,
-                onChange = { vm.updateRollRate(it.roundToInt()) },
-                onDone = { vm.saveRoll() }
-            )
+            val drums = vm.pads.filter { !it.hidden && it.enabled }
+            var picked by remember { mutableIntStateOf(-1) }
+            val pad = drums.firstOrNull { it.id == picked } ?: drums.firstOrNull()
 
-            SectionLabel("Loudness while rolling")
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                listOf("Steady", "Build up", "Fade out").forEachIndexed { i, name ->
-                    val on = vm.rollShape == i
-                    Box(
-                        Modifier
-                            .weight(1f)
-                            .height(40.dp)
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(if (on) RollRose.copy(alpha = 0.28f) else Color.White.copy(alpha = 0.06f))
-                            .border(1.dp, if (on) RollRose else Color.White.copy(alpha = 0.14f), RoundedCornerShape(12.dp))
-                            .clickable { vm.updateRollShape(i) },
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text(name, color = if (on) RollRose else Color(0xFFE5E7EB), fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+            if (pad == null) {
+                Text("Add a pad to the kit to set its roll.", fontSize = 12.sp, color = Muted)
+            } else {
+                val roll = vm.rollFor(pad.id)
+                fun change(s: RollSettings) { vm.setRoll(pad.id, s); vm.saveRoll(pad.id) }
+
+                SectionLabel("Pick a drum")
+                Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    drums.forEach { d ->
+                        val on = d.id == pad.id
+                        Box(
+                            Modifier
+                                .height(36.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(if (on) RollRose.copy(alpha = 0.28f) else Color.White.copy(alpha = 0.06f))
+                                .border(1.dp, if (on) RollRose else Color.White.copy(alpha = 0.14f), RoundedCornerShape(12.dp))
+                                .clickable { picked = d.id }
+                                .padding(horizontal = 12.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            val name = if (vm.rollFor(d.id).on) d.label else "${d.label} (off)"
+                            Text(name, color = if (on) RollRose else Color(0xFFE5E7EB), fontSize = 12.sp)
+                        }
                     }
                 }
-            }
 
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Column(Modifier.weight(1f)) {
-                    Text("Natural feel", color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
-                    Text("Slightly uneven timing and volume, like two hands", fontSize = 11.sp, color = Muted)
-                }
-                Switch(
-                    checked = vm.rollHumanize,
-                    onCheckedChange = { vm.updateRollHumanize(it) },
-                    colors = SwitchDefaults.colors(checkedTrackColor = RollRose, checkedThumbColor = Cream)
-                )
-            }
-
-            SectionLabel("Pads that roll")
-            listOf(
-                ROLL_SNARE to "Snares",
-                ROLL_TOM to "Toms",
-                ROLL_KICK to "Kicks",
-                ROLL_HAT to "Hi-hats",
-                ROLL_CYMBAL to "Cymbals"
-            ).forEach { (bit, name) ->
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(name, color = Color.White, fontSize = 14.sp, modifier = Modifier.weight(1f))
+                    Text("${pad.label} rolls", color = Color.White, fontSize = 14.sp, modifier = Modifier.weight(1f))
                     Switch(
-                        checked = (vm.rollGroups and bit) != 0,
-                        onCheckedChange = { vm.toggleRollGroup(bit, it) },
+                        checked = roll.on,
+                        onCheckedChange = { change(roll.copy(on = it)) },
                         colors = SwitchDefaults.colors(checkedTrackColor = RollRose, checkedThumbColor = Cream)
                     )
+                }
+
+                ParamSlider(
+                    label = "Hold before rolling", valueText = "${roll.delayMs} ms",
+                    value = roll.delayMs.toFloat(), range = 1f..800f,
+                    onChange = { vm.setRoll(pad.id, vm.rollFor(pad.id).copy(delayMs = it.roundToInt())) },
+                    onDone = { vm.saveRoll(pad.id) }
+                )
+                ParamSlider(
+                    label = "Speed", valueText = "${roll.rate} hits / sec",
+                    value = roll.rate.toFloat(), range = 6f..24f,
+                    onChange = { vm.setRoll(pad.id, vm.rollFor(pad.id).copy(rate = it.roundToInt())) },
+                    onDone = { vm.saveRoll(pad.id) }
+                )
+
+                SectionLabel("Loudness while rolling")
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    listOf("Steady", "Build up", "Fade out").forEachIndexed { i, name ->
+                        val on = roll.shape == i
+                        Box(
+                            Modifier
+                                .weight(1f)
+                                .height(40.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(if (on) RollRose.copy(alpha = 0.28f) else Color.White.copy(alpha = 0.06f))
+                                .border(1.dp, if (on) RollRose else Color.White.copy(alpha = 0.14f), RoundedCornerShape(12.dp))
+                                .clickable { change(roll.copy(shape = i)) },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(name, color = if (on) RollRose else Color(0xFFE5E7EB), fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                }
+
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Natural feel", color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                        Text("Slightly uneven timing and volume, like two hands", fontSize = 11.sp, color = Muted)
+                    }
+                    Switch(
+                        checked = roll.humanize,
+                        onCheckedChange = { change(roll.copy(humanize = it)) },
+                        colors = SwitchDefaults.colors(checkedTrackColor = RollRose, checkedThumbColor = Cream)
+                    )
+                }
+
+                OutlinedButton(onClick = { vm.copyRollToAll(pad.id) }, modifier = Modifier.fillMaxWidth()) {
+                    Text("Copy these settings to all drums")
                 }
             }
             Text(

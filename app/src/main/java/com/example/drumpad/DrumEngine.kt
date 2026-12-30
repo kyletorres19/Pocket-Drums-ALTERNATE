@@ -54,6 +54,9 @@ class DrumEngine {
     @Volatile
     private var master = 1f
 
+    @Volatile private var reverb = 0f
+    @Volatile private var delayMix = 0f
+
     @Volatile
     private var released = false
 
@@ -67,6 +70,13 @@ class DrumEngine {
         DrumSynth.SAMPLE_RATE
     }
     private val block = max(64, rate / 250) // about 4 ms per mixing block
+    private val effectBuffer = FloatArray(rate / 3)
+    private var effectPos = 0
+
+    fun setEffects(reverbAmount: Float, delayAmount: Float) {
+        reverb = reverbAmount.coerceIn(0f, 0.8f)
+        delayMix = delayAmount.coerceIn(0f, 0.7f)
+    }
 
     /** Measured delay between handing a frame to the output and hearing it (ms), 0 until known. */
     @Volatile
@@ -253,6 +263,17 @@ class DrumEngine {
             }
             v.pos += n
             if (done || v.pos >= data.size) voices.removeAt(i) else i++
+        }
+        // Lightweight feedback delay / room tail, processed on the audio thread.
+        val rv = reverb
+        val dl = delayMix
+        for (k in acc.indices) {
+            val dry = acc[k]
+            val echo = effectBuffer[effectPos]
+            val wet = dry + echo * (0.22f + rv * 0.58f)
+            effectBuffer[effectPos] = dry * (0.10f + rv * 0.42f) + echo * 0.34f
+            acc[k] = dry * (1f - dl * 0.45f) + echo * dl + (wet - dry) * rv
+            effectPos++; if (effectPos >= effectBuffer.size) effectPos = 0
         }
     }
 
