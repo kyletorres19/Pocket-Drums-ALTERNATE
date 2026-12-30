@@ -60,10 +60,10 @@ object StudioTools {
             }
         }
         val d=DataOutputStream(out); val dataBytes=frames*2
-        d.writeBytes("RIFF"); d.writeInt(Integer.reverseBytes(36+dataBytes)); d.writeBytes("WAVEfmt "); d.writeInt(Integer.reverseBytes(16)); d.writeShort(Short.reverseBytes(1)); d.writeShort(Short.reverseBytes(1)); d.writeInt(Integer.reverseBytes(sampleRate)); d.writeInt(Integer.reverseBytes(sampleRate*2)); d.writeShort(Short.reverseBytes(2)); d.writeShort(Short.reverseBytes(16)); d.writeBytes("data"); d.writeInt(Integer.reverseBytes(dataBytes))
-        mix.forEach { x -> val y=(x/(1f+kotlin.math.abs(x))).coerceIn(-1f,1f); d.writeShort(Short.reverseBytes((y*32767).toInt().toShort())) }; d.flush()
+        d.writeBytes("RIFF"); d.writeInt(Integer.reverseBytes(36+dataBytes)); d.writeBytes("WAVEfmt "); d.writeInt(Integer.reverseBytes(16)); d.writeShort(swap16(1)); d.writeShort(swap16(1)); d.writeInt(Integer.reverseBytes(sampleRate)); d.writeInt(Integer.reverseBytes(sampleRate*2)); d.writeShort(swap16(2)); d.writeShort(swap16(16)); d.writeBytes("data"); d.writeInt(Integer.reverseBytes(dataBytes))
+        mix.forEach { x -> val y=(x/(1f+kotlin.math.abs(x))).coerceIn(-1f,1f); d.writeShort(swap16((y*32767).toInt().toShort())) }; d.flush()
     }
 }
 
-private fun Int.reverseBytes(): Int = java.lang.Integer.reverseBytes(this)
-private fun Short.reverseBytes(): Short = java.lang.Short.reverseBytes(this)
+
+private fun swap16(v: Number): Int = java.lang.Short.reverseBytes(v.toShort()).toInt()
