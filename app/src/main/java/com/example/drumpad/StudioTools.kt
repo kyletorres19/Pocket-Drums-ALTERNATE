@@ -64,3 +64,6 @@ object StudioTools {
         mix.forEach { x -> val y=(x/(1f+kotlin.math.abs(x))).coerceIn(-1f,1f); d.writeShort(Short.reverseBytes((y*32767).toInt().toShort())) }; d.flush()
     }
 }
+
+private fun Int.reverseBytes(): Int = java.lang.Integer.reverseBytes(this)
+private fun Short.reverseBytes(): Short = java.lang.Short.reverseBytes(this)
